@@ -1566,25 +1566,185 @@ GEN_MARK = os.path.basename(GENERATED_DIR.rstrip("/"))
 
 
 _GEN_TITLES = None
+NEW_FILES = set()          # basenames of the specs Agent 2 wrote in THIS run
+OBSOLETE_TOKENS = []       # things the merged change removed (attributes, ids, classes, visible text)
+OBSOLETE_ROWS = []         # failing existing tests that check something the change removed
 
 
 def _generated_titles():
-    """Scenario titles of the generated feature files (Cucumber's JUnit rows carry the feature name, not the path)."""
+    """Scenario titles of the specs written in this run (Cucumber's JUnit rows carry the feature name, not the path)."""
     global _GEN_TITLES
     if _GEN_TITLES is None:
         _GEN_TITLES = set()
         for d in (GENERATED_DIR, QUARANTINE_DIR):
             for f in list_spec_files(d, recursive=True):
-                _GEN_TITLES |= {x for x in map(test_title, read(f).splitlines()) if x}
+                if os.path.basename(f) in NEW_FILES:
+                    _GEN_TITLES |= {x for x in map(test_title, read(f).splitlines()) if x}
     return _GEN_TITLES
 
 
 def is_generated_row(row):
-    """Is this result row from a newly generated spec? (JUnit classname is the file path or dotted module path)"""
-    cls = (row[0] or "").replace("\\", "/").replace(".", "/")
-    if GEN_MARK in cls.split("/"):
+    """Is this result row from a spec written in this run? (JUnit classname is the file path or dotted module path.)
+    Specs generated in earlier runs live in the same folder but are existing tests, not new ones."""
+    cls = (row[0] or "").replace("\\", "/")
+    if os.path.basename(cls) in NEW_FILES:
         return True
     return bool(RUNNER.get("rows_by_title")) and (row[1] or "") in _generated_titles()
+
+
+_FRAMEWORK_ATTRS = ("data-enhance", "data-bs-", "data-toggle", "data-target", "data-dismiss", "data-ride", "data-slide",
+                    "data-popper", "data-id", "data-key", "data-value", "data-index")
+
+
+def _line_tokens(line, aria=True, strong=None):
+    """Names a test can look for in one line of markup: data-* attributes, ids, CSS classes, visible text."""
+    out = {m.lower() for m in re.findall(r"\bdata-[\w-]+", line) if not m.lower().startswith(_FRAMEWORK_ATTRS)}
+    if aria:
+        out |= {m.lower() for m in re.findall(r"\baria-[\w-]+", line)}
+    ids = {m.lower() for m in re.findall(r"""\bid=["']([\w-]{4,})["']""", line)}
+    out |= ids
+    if strong is not None:  # names a test would target: data-* attributes, ids, visible text
+        strong |= {t for t in out if t.startswith("data-")} | ids
+    for cls in re.findall(r"""\bclass=["']([^"']+)["']""", line):
+        out |= {c.lower() for c in cls.split() if len(c) >= 6 and "-" in c}
+    if "<" in line:  # visible text of markup lines: tags and template expressions are cut away
+        txt = re.sub(r"<[^>]*>", "|", line)
+        txt = re.sub(r"@\([^)]*\)|@[\w.?]+(\([^)]*\))?|\{\{[^}]*\}\}|\$\{[^}]*\}|[$%{}]", "|", txt)
+        for seg in txt.split("|"):
+            seg = re.sub(r"\s+", " ", seg).strip(" :.,-()[]")
+            if len(seg) >= 8 and len(seg.split()) >= 2 and not seg.startswith(("//", "/*")):
+                out.add(seg.lower())
+                if strong is not None:
+                    strong.add(seg.lower())
+    return out
+
+
+def _diff_lines(diff):
+    """(removed, added) lines of the application files in a diff (changes to the tests themselves are skipped)."""
+    rem, add, skip = [], [], False
+    e2e = E2E_DIR.rstrip("/") + "/"
+    for ln in diff.splitlines():
+        if ln.startswith("diff --git"):
+            m = re.match(r"diff --git a/(.*?) b/", ln)
+            skip = bool(m) and m.group(1).startswith(e2e)
+            continue
+        if skip or ln.startswith(("---", "+++")):
+            continue
+        if ln.startswith("-"):
+            rem.append(ln[1:])
+        elif ln.startswith("+"):
+            add.append(ln[1:])
+    return rem, add
+
+
+def removed_tokens(diff):
+    """What the merged change took away from the application: attribute names, ids, CSS classes and visible text
+    that appear in removed lines, are not added back, and exist nowhere in the source any more."""
+    rem_lines, add_lines = _diff_lines(diff)
+    rem = set().union(*map(_line_tokens, rem_lines)) if rem_lines else set()
+    add = set().union(*map(_line_tokens, add_lines)) if add_lines else set()
+    gone = sorted(rem - add, key=lambda t: (-len(t), t))[:150]
+    head = os.getenv("DIFF_HEAD") or "HEAD"
+    still = lambda t: run(["git", "grep", "-q", "-i", "-F", "-e", t, head, "--", SRC_DIR]).returncode == 0
+    return [t for t in gone if not still(t)]
+
+
+def added_elements(diff):
+    """What the change put on the page: one entry per added line that carries a new data-* attribute, id or
+    visible text -> {"label": the name a test would look for, "tokens": every name on that line}."""
+    rem_lines, add_lines = _diff_lines(diff)
+    old = set().union(*map(_line_tokens, rem_lines)) if rem_lines else set()
+    out, seen = [], set()
+    for ln in add_lines:
+        strong = set()
+        new = {t for t in _line_tokens(ln, aria=False, strong=strong) if t not in old}
+        strong &= new
+        if not strong:
+            continue
+        key = next((t for t in sorted(strong) if t.startswith("data-")), None) or next(
+            (t for t in sorted(strong) if " " not in t), None) or sorted(strong)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        phrase = next((t for t in sorted(strong, key=len, reverse=True) if " " in t), "")
+        out.append({"label": key, "phrase": phrase, "tokens": sorted(new)})
+    return out
+
+
+COVERAGE_GAPS = []   # added elements that still have no test after the coverage pass
+
+
+def coverage_pass(diff, analysis, static):
+    """Everything the change added to the page should be looked at by some test. For what no test mentions after
+    Agent 2's first pass, ask Agent 2 once more; whatever is still uncovered is listed in the report."""
+    global COVERAGE_GAPS
+    COVERAGE_GAPS = []
+    if not diff:
+        return []
+    try:
+        gaps = uncovered_elements(diff)
+        if not gaps:
+            return []
+        print(f"🔎 Coverage check: {len(gaps)} added element(s) no test mentions yet: {', '.join(g['label'] for g in gaps[:8])}")
+        extra = coverage_gap_scenarios(analysis, gaps)
+        analysis.setdefault("test_scenarios", []).extend(extra)
+        written = agent_2_automate({"test_scenarios": extra, "blast_radius": analysis.get("blast_radius", {})}, static)
+        COVERAGE_GAPS = [g["phrase"] or g["label"] for g in uncovered_elements(diff)]
+        return written
+    except LLMUnavailable:
+        raise
+    except Exception as e:  # the check must never stop the pipeline
+        print(f"ℹ️  Coverage check skipped: {e}")
+        return []
+
+
+def tests_text():
+    """Lower-cased text of every test file and helper (what a test could already be looking for)."""
+    files = set(list_spec_files(E2E_DIR, recursive=True)) | {f for f in HELPER_FILES if os.path.exists(f)}
+    return "\n".join(read(f) for f in sorted(files)).lower()
+
+
+def uncovered_elements(diff, extra_text=""):
+    """Added elements that no test file (and nothing in extra_text) mentions yet."""
+    text = tests_text() + "\n" + extra_text.lower()
+    return [e for e in added_elements(diff) if not any(t in text for t in e["tokens"])]
+
+
+def coverage_gap_scenarios(analysis, gaps, limit=6):
+    """Scenarios for added elements that nothing covers, in the format Agent 1 uses, so Agent 2 writes the tests."""
+    pages = ", ".join(analysis.get("blast_radius", {}).get("affected_pages", [])) or "the page that shows it"
+    base = next((x for x in analysis.get("test_scenarios", []) if x.get("target_spec")), {})
+    owner = safe_name(base.get("target_spec"), "ChangeCoverage")
+    out = []
+    for i, g in enumerate(gaps[:limit], start=1):
+        what = g["phrase"] or g["label"]
+        sel = f" (selector or id: {g['label']})" if g["label"] != what else ""
+        out.append({
+            "id": f"TC_COVERAGE_{i:03d}", "title": f"Verify '{what}' is shown on the page after this change",
+            "steps": [f"Open {pages}; put the page in a state where the element is visible (use the helpers)",
+                      f"Find the element{sel}"],
+            "expected": f"The element is present and shows the exact value the application computes for the test data: {what}",
+            "type": "positive", "priority": "P2", "logged_in": base.get("logged_in", True), "status": "missing",
+            "covered_by": [], "automatable": True, "target_spec": owner, "origin": "coverage check"})
+    return out
+
+
+def row_spec_text(row):
+    """Text of the test file a result row belongs to ('' when it cannot be found)."""
+    base = os.path.basename((row[0] or "").replace("\\", "/"))
+    files = list_spec_files(E2E_DIR, recursive=True)
+    hit = [f for f in files if os.path.basename(f) == base]
+    if not hit and RUNNER.get("rows_by_title"):
+        hit = [f for f in files if (row[1] or "") in read(f)]
+    return "\n".join(read(f) for f in hit).lower()
+
+
+def obsolete_hits(row):
+    """Removed things this failing test still looks for (empty list: the failure is not explained by a removal)."""
+    if not OBSOLETE_TOKENS:
+        return []
+    text = row_spec_text(row)
+    return [t for t in OBSOLETE_TOKENS if t in text][:4]
 
 
 def is_setup_row(row):
@@ -1600,13 +1760,26 @@ def build_decision(results, generated, quarantined):
     if not bad:
         return ""
     new_fail = [r for r in bad if is_generated_row(r)]
-    old_fail = [r for r in bad if not is_generated_row(r) and not is_setup_row(r)]
+    other = [r for r in bad if not is_generated_row(r) and not is_setup_row(r)]
+    hits = {id(r): obsolete_hits(r) for r in other}
+    obsolete = [r for r in other if hits[id(r)]]
+    old_fail = [r for r in other if not hits[id(r)]]
     setup_fail = [r for r in bad if is_setup_row(r)]
     first = lambda r: (r[4] or "").strip().splitlines()[0][:200] if (r[4] or "").strip() else f"see the {RUNNER['label']} report"
     out = ["## ⚠️ Needs your decision", ""]
     if setup_fail:
         out += ["- **Login setup failed**, so no browser test could run. This points to the environment "
                 "(app did not start, seeded user missing, or the login page changed) rather than to a single test.", ""]
+    if obsolete:
+        by_file = {}
+        for r in obsolete:
+            by_file.setdefault(r[0], []).append(r)
+        out += [f"**{len(obsolete)} existing test(s) check something this change removed:**", ""]
+        for f, rs in by_file.items():
+            seen = sorted({t for r in rs for t in hits[id(r)]})[:3]
+            out += [f"- `{f}` - {len(rs)} failing test(s), looking for: " + ", ".join(f"`{t}`" for t in seen)]
+        out += ["", "These are most likely **not regressions**: the feature they cover is gone, so the tests are out of date. "
+                "Retire or update them. The agent never edits or deletes existing tests.", ""]
     if old_fail:
         out += ["**Existing test(s) failed after this change:**", ""]
         out += [f"- `{r[0]}` - {r[1]}: {first(r)}" for r in old_fail]
@@ -1617,20 +1790,46 @@ def build_decision(results, generated, quarantined):
                 "update the test.",
                 "",
                 "The agent never edits existing tests and never decides this for you."]
-    if new_fail and not old_fail:
-        out += ["**Only the newly generated test(s) failed; the existing tests are green:**", ""]
+    if new_fail:
+        out += ["**Newly generated test(s) failed:**" if (old_fail or obsolete) else
+                "**Only the newly generated test(s) failed; the existing tests are green:**", ""]
         out += [f"- `{r[0]}` - {r[1]}: {first(r)}" for r in new_fail]
-        out += ["", "The merged change is probably fine; the generated test is probably wrong or flaky."]
+        if not old_fail:
+            out += ["", "The merged change is probably fine; the generated test is probably wrong or flaky."]
+    kept = [g for g in generated if g not in quarantined]
+    if quarantined and kept:
+        out += ["", f"{len(kept)} new spec(s) passed and are kept for the normal PR."]
     if quarantined:
         out += ["", f"**{len(quarantined)} generated spec(s) were held back** (not added to the suite) and opened in a "
                 "**draft PR** for review: " + ", ".join(f"`{os.path.basename(p)}`" for p in quarantined) + ". "
                 "Do not merge it until the failure above is resolved."]
+    elif generated and not new_fail:
+        out += ["", f"{len(generated)} new spec(s) passed and are kept for the normal PR."]
     elif generated:
         out += ["", "No generated spec was kept."]
     else:
         out += ["", "No new tests could be verified in this run, so there is no PR to review."]
     out.append("")
     return "\n".join(out)
+
+
+def failing_new_specs(generated, bad_rows):
+    """The specs written in this run that own at least one failing result row."""
+    held = []
+    for g in generated:
+        titles = {test_title(x) for x in read(g).splitlines()} if RUNNER.get("rows_by_title") else set()
+        for r in bad_rows:
+            if not is_generated_row(r):
+                continue
+            if os.path.basename((r[0] or "").replace("\\", "/")) == os.path.basename(g) or (r[1] or "") in titles:
+                held.append(g)
+                break
+    return held
+
+
+def regress_exists(results):
+    """Is any failing row NOT explained by something the change removed (and not a new spec)?"""
+    return any(r[2] == "FAIL" and not is_generated_row(r) and not obsolete_hits(r) for r in results)
 
 
 def write_report(analysis, static, inventory, selected, generated, results, failed, llm_error, quarantined, decision=""):
@@ -1642,10 +1841,14 @@ def write_report(analysis, static, inventory, selected, generated, results, fail
     lines = [
         "# 🤖 Post-Merge Autonomous QA Report",
         "",
-        f"**Overall:** {'❌ FAILED' if failed else '✅ PASSED'}  |  **Risk:** {analysis.get('risk_level', '-')}"
+        f"**Overall:** {'❌ FAILED' if failed else ('⚠️ PASSED - some existing tests need retiring or updating' if any(r[2] == 'FAIL' for r in results) else '✅ PASSED')}  |  **Risk:** {analysis.get('risk_level', '-')}"
         + ("  |  ⚠️ repo-wide change - all journeys considered" if static["full_run"] else ""),
         "",
         *([decision] if decision else []),
+        *(["## 🔎 Added by this change but not checked by any test", "",
+           *[f"- {g}" for g in COVERAGE_GAPS], "",
+           "The agent tried to automate these and could not (or the test was held back). Add a test or confirm a manual check.", ""]
+          if COVERAGE_GAPS else []),
         "## Impact summary",
         analysis.get("impact_summary", "-"),
         "",
@@ -1760,24 +1963,39 @@ def main():
 
         print(f"🤖 Stage 3: Agent 2 automating missing scenarios with {RUNNER['label']}...")
         generated = agent_2_automate(analysis, static)
+        generated += coverage_pass(diff, analysis, static)
     except (LLMUnavailable, ValueError) as e:  # ValueError covers malformed JSON from the LLM
         llm_error = str(e)
         print(f"⚠️  {e}\n➡️  Continuing with rule-based impact analysis (existing tests of impacted journeys).")
         analysis = rule_based_scenarios(static)
 
     selected, new_specs = select_tests(analysis, static, inventory, generated, llm_error is None)
+    global NEW_FILES, OBSOLETE_TOKENS
+    NEW_FILES = {os.path.basename(g) for g in generated}
+    OBSOLETE_TOKENS = removed_tokens(diff) if diff else []
+    if OBSOLETE_TOKENS:
+        print(f"   Removed by this change: {', '.join(OBSOLETE_TOKENS[:8])}{' ...' if len(OBSOLETE_TOKENS) > 8 else ''}")
+    _generated_titles()
     print("🧪 Stage 4: running affected tests only...")
     failed, results = run_e2e(selected, new_specs)
     quarantined = {}
     decision = build_decision(results, generated, {}) if failed else ""
     if failed and generated:
         bad = [r for r in results if r[2] == "FAIL"]
-        only_new = bool(bad) and all(is_generated_row(r) for r in bad)
-        quarantined = quarantine_generated_tests(generated)
-        decision = build_decision(results, generated, quarantined)
-        if only_new:
-            print("ℹ️  Only the new tests failed; existing tests are green. New specs quarantined.")
+        regress = [r for r in bad if not is_generated_row(r) and not obsolete_hits(r)]  # setup failures included
+        if regress:  # the merged code may be wrong, so tests written from it cannot be trusted
+            quarantined = quarantine_generated_tests(generated)
+        else:  # only new tests failed, or existing tests the change made obsolete: hold back just the failing new specs
+            bad_new = failing_new_specs(generated, bad)
+            quarantined = quarantine_generated_tests(bad_new)
+            kept = [g for g in generated if g not in bad_new]
+            if kept:
+                print(f"ℹ️  {len(kept)} new spec(s) passed and are kept: {', '.join(os.path.basename(k) for k in kept)}")
+            print("ℹ️  No regression found in existing tests; failing new tests quarantined.")
             failed = False
+        decision = build_decision(results, generated, quarantined)
+    elif failed and not regress_exists(results):
+        failed = False  # only existing tests the change made obsolete failed: not a regression
     if FAILED_DRAFTS:  # Agent 2 could not get these passing: hand them to a human instead of dropping them
         os.makedirs(QUARANTINE_DIR, exist_ok=True)
         notes = ["", "### Drafts that failed validation", "",

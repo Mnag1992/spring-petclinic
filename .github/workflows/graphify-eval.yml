@@ -1,0 +1,50 @@
+name: Graphify evaluation (measure only)
+
+# Compares the agent's own impact analysis with graphify's code graph over recent commits.
+# It changes nothing in the repo and calls no LLM. Run it by hand: Actions > Graphify evaluation > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      commits:
+        description: "How many recent commits (touching the source folder) to compare"
+        default: "6"
+      depth:
+        description: "graphify depth: how many caller-of-caller hops count as affected"
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUNBUFFERED: "1"
+      GRAPHIFY_BACKEND: none   # code-only graph: parsed locally with tree-sitter, nothing is sent anywhere
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # worktrees of older commits need the history
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install graphify
+        run: pip install graphifyy   # note the double y: other 'graphify*' packages are unrelated
+
+      - name: Compare
+        run: python qa-agent/graphify_compare.py --commits "${{ inputs.commits }}" --depth "${{ inputs.depth }}" --out graphify-compare.md
+
+      - name: Show the result
+        if: always()
+        run: |
+          [ -f graphify-compare.md ] && cat graphify-compare.md >> "$GITHUB_STEP_SUMMARY" || echo "No result file" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graphify-compare
+          path: |
+            graphify-compare.md
+            graphify-compare.json
